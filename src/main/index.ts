@@ -117,15 +117,77 @@ function backupConfigOnClose() {
   }
 }
 
+// Get primary display bounds for validation
+function getPrimaryDisplayBounds() {
+  const { screen } = require('electron')
+  const primaryDisplay = screen.getPrimaryDisplay()
+  return primaryDisplay.workArea
+}
+
+// Validate and correct window state bounds
+function validateWindowState(state: any): any {
+  const displayBounds = getPrimaryDisplayBounds()
+  const minWidth = 300
+  const minHeight = 300
+  // Conservative: don't allow window larger than display (with small buffer for DPI/rounding)
+  const maxWidth = displayBounds.width + 50
+  const maxHeight = displayBounds.height + 50
+  
+  let isValid = true
+  
+  // Check width and height
+  if (!Number.isFinite(state.width) || state.width < minWidth || state.width > maxWidth) {
+    console.warn(`[WindowState] Invalid width ${state.width}; resetting to default 1200`)
+    state.width = 1200
+    isValid = false
+  }
+  
+  if (!Number.isFinite(state.height) || state.height < minHeight || state.height > maxHeight) {
+    console.warn(`[WindowState] Invalid height ${state.height}; resetting to default 800`)
+    state.height = 800
+    isValid = false
+  }
+  
+  // Check x position (allow slight off-screen, but catch fullscreen/corruption scenarios)
+  if (!Number.isFinite(state.x)) {
+    console.warn(`[WindowState] Invalid x position ${state.x}; resetting to 0`)
+    state.x = 0
+    isValid = false
+  } else if (state.x < -500 || state.x > displayBounds.width + 500) {
+    console.warn(`[WindowState] Out-of-bounds x position ${state.x} (display width: ${displayBounds.width}); resetting to 0`)
+    state.x = 0
+    isValid = false
+  }
+  
+  // Check y position
+  if (!Number.isFinite(state.y)) {
+    console.warn(`[WindowState] Invalid y position ${state.y}; resetting to 0`)
+    state.y = 0
+    isValid = false
+  } else if (state.y < -500 || state.y > displayBounds.height + 500) {
+    console.warn(`[WindowState] Out-of-bounds y position ${state.y} (display height: ${displayBounds.height}); resetting to 0`)
+    state.y = 0
+    isValid = false
+  }
+  
+  // Log the state for diagnostics
+  console.log(
+    `[WindowState] Loaded: x=${state.x}, y=${state.y}, width=${state.width}, height=${state.height}, ` +
+    `isMaximized=${state.isMaximized} [displayBounds: ${displayBounds.width}x${displayBounds.height}] [valid=${isValid}]`
+  )
+  
+  return state
+}
+
 // Load window state from storage
 function loadWindowState() {
   const stateFile = path.join(app.getPath('userData'), 'windowState.json')
-  const defaultState = { width: 1200, height: 800 }
+  const defaultState = { width: 1200, height: 800, x: 0, y: 0, isMaximized: false }
   
   if (fs.existsSync(stateFile)) {
     try {
       const state = JSON.parse(fs.readFileSync(stateFile, 'utf-8'))
-      return state
+      return validateWindowState(state)
     } catch (error) {
       console.error('Error reading window state:', error)
       return defaultState
@@ -139,35 +201,55 @@ function loadWindowState() {
 function saveWindowState(window: BrowserWindow) {
   if (!window) return
 
-  const isMaximized = window.isMaximized()
-  const currentState = loadWindowState()
-  const bounds = window.getBounds()
-  const contentBounds = window.getContentBounds()
+  try {
+    const isMaximized = window.isMaximized()
+    const currentState = loadWindowState()
+    const bounds = window.getBounds()
+    const contentBounds = window.getContentBounds()
 
-  const state = {
-    x: isMaximized ? currentState.x ?? bounds.x : bounds.x,
-    y: isMaximized ? currentState.y ?? bounds.y : bounds.y,
-    // Persist content size to avoid frame rounding drift on fractional DPI scaling.
-    width: isMaximized ? currentState.width ?? contentBounds.width : contentBounds.width,
-    height: isMaximized ? currentState.height ?? contentBounds.height : contentBounds.height,
-    isMaximized,
+    // Defensive: validate before saving
+    if (!Number.isFinite(bounds.width) || !Number.isFinite(bounds.height) ||
+        !Number.isFinite(bounds.x) || !Number.isFinite(bounds.y)) {
+      console.error('[WindowState] Bounds contain NaN or Infinity; skipping save to prevent corruption', {
+        bounds,
+        isMaximized
+      })
+      return
+    }
+
+    const state = {
+      x: isMaximized ? currentState.x ?? bounds.x : bounds.x,
+      y: isMaximized ? currentState.y ?? bounds.y : bounds.y,
+      // Persist content size to avoid frame rounding drift on fractional DPI scaling.
+      width: isMaximized ? currentState.width ?? contentBounds.width : contentBounds.width,
+      height: isMaximized ? currentState.height ?? contentBounds.height : contentBounds.height,
+      isMaximized,
+    }
+    
+    console.log(
+      `[WindowState] Saving: x=${state.x}, y=${state.y}, width=${state.width}, height=${state.height}, isMaximized=${state.isMaximized}`
+    )
+    
+    const stateFile = path.join(app.getPath('userData'), 'windowState.json')
+    
+    // Ensure directory exists
+    const dir = path.dirname(stateFile)
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true })
+    }
+    
+    fs.writeFileSync(stateFile, JSON.stringify(state, null, 2))
+  } catch (error) {
+    console.error('[WindowState] Error saving window state:', error)
   }
-  
-  const stateFile = path.join(app.getPath('userData'), 'windowState.json')
-  
-  // Ensure directory exists
-  const dir = path.dirname(stateFile)
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true })
-  }
-  
-  fs.writeFileSync(stateFile, JSON.stringify(state, null, 2))
 }
 
 function createWindow() {
   const windowState = loadWindowState()
   const appSettings = loadSettings()
   const windowTitle: string = appSettings?.title || 'obs-tiles'
+
+  console.log('[Window] Creating window with state:', windowState)
 
   mainWindow = new BrowserWindow({
     x: windowState.x,
@@ -183,8 +265,11 @@ function createWindow() {
     },
   })
 
+  console.log('[Window] BrowserWindow created, bounds:', mainWindow.getBounds())
+
   // Restore maximized state if it was maximized before
   if (windowState.isMaximized) {
+    console.log('[Window] Restoring maximized state')
     mainWindow.maximize()
   }
 
@@ -192,6 +277,19 @@ function createWindow() {
   mainWindow.webContents.on('page-title-updated', (event) => {
     event.preventDefault()
     mainWindow?.setTitle(windowTitle)
+  })
+
+  // Add focus/blur logging for diagnostics
+  mainWindow.on('focus', () => {
+    console.log('[Window] Focus gained')
+  })
+
+  mainWindow.on('blur', () => {
+    console.log('[Window] Focus lost')
+  })
+
+  mainWindow.on('show', () => {
+    console.log('[Window] Window shown, bounds:', mainWindow?.getBounds())
   })
 
   if (isDev) {
@@ -222,13 +320,17 @@ function createWindow() {
 
   // Save window state on close
   mainWindow.on('close', () => {
+    console.log('[Window] Window closing, saving state')
     backupConfigOnClose()
     saveWindowState(mainWindow!)
   })
 
   mainWindow.on('closed', () => {
+    console.log('[Window] Window closed')
     mainWindow = null
   })
+
+  console.log('[Window] Setup complete')
 }
 
 app.on('ready', createWindow)
