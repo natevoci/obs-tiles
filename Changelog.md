@@ -2,6 +2,17 @@
 
 ## Feature History
 
+### 2026-12-24
+
+**fix(electron): Add window bounds validation to prevent rendering/focus corruption**
+
+- Implemented comprehensive window state validation in `loadWindowState()` to detect and correct corrupted bounds.
+- Added checks for invalid dimensions (NaN, Infinity, out-of-bounds coordinates) that could cause the window to render incorrectly or block other app rendering.
+- Conservative bounds validation: width/height constrained to ±50px buffer around display dimensions; x/y coordinates validated to be within ±500px of display edges.
+- Added defensive NaN/Infinity checks in `saveWindowState()` to prevent corrupt values from being persisted.
+- Comprehensive diagnostic logging added for window state load/save operations, including bounds values and validation results.
+- Added focus/blur/show event logging to help diagnose window state issues and rendering problems.
+
 ### 2026-05-31
 
 **Version 5.2 release**
